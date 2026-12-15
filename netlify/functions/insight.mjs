@@ -12,7 +12,13 @@
  *   POST /api/insight  { scope: 'management', period }   -> force regenerate
  *
  * Summaries are cached in Blobs so the same week is not re-billed on every
- * page load. Regenerating is always explicit.
+ * page load. Regenerating is always explicit, and every model call is billed
+ * to the site key, so generations are limited:
+ *   - one forced regeneration per summary per hour, shared by all callers
+ *   - USER_GENERATIONS_PER_WINDOW model calls per user per hour
+ *   - one generation per summary and MAX_CONCURRENT_GENERATIONS in total
+ *     at a time on each function instance
+ * A refused request gets a 429 and makes no model call.
  */
 
 import { getStore } from '@netlify/blobs';
@@ -29,8 +35,82 @@ import {
 
 const HISTORY_DEPTH = 8;
 
+const LIMIT_WINDOW_MS = 60 * 60 * 1000;
+const USER_GENERATIONS_PER_WINDOW = 12;
+const MAX_CONCURRENT_GENERATIONS = 3;
+
+const generating = new Set();
+
 function store() {
   return getStore({ name: 'insights', consistency: 'strong' });
+}
+
+function claimStore() {
+  return getStore({ name: 'insight-claims', consistency: 'strong' });
+}
+
+function tooMany(error, retryAfter) {
+  return new Response(JSON.stringify({ ok: false, error, retry_after: retryAfter }), {
+    status: 429,
+    headers: { 'content-type': 'application/json', 'retry-after': String(retryAfter) },
+  });
+}
+
+/** Atomically create `key`. False when it already exists, on any instance. */
+async function claim(claims, key, record) {
+  const res = await claims.setJSON(key, record, { onlyIfNew: true });
+  return res?.modified !== false;
+}
+
+/**
+ * Run `call` (the billed model call) only if the limits allow it. Returns the
+ * call's result, or a 429 Response when refused.
+ *
+ * The in-process reservation is taken synchronously, before any await, so
+ * overlapping requests on one instance cannot all get through. The blob
+ * claims use onlyIfNew, so the limits also hold across instances: only the
+ * first writer of a claim key gets it.
+ */
+async function limitedGeneration({ user, cacheKey, refresh }, call) {
+  if (generating.has(cacheKey)) {
+    return tooMany('This summary is already being generated. Try again shortly.', 30);
+  }
+  if (generating.size >= MAX_CONCURRENT_GENERATIONS) {
+    return tooMany('Too many summaries are being generated right now. Try again shortly.', 30);
+  }
+  generating.add(cacheKey);
+
+  try {
+    const now = Date.now();
+    const window = Math.floor(now / LIMIT_WINDOW_MS);
+    const retryAfter = Math.max(1, Math.ceil(((window + 1) * LIMIT_WINDOW_MS - now) / 1000));
+    const claims = claimStore();
+    const record = { by: user.email, at: new Date(now).toISOString(), summary: cacheKey };
+    const refreshKey = `refresh/${window}/${cacheKey}`;
+
+    if (refresh && await claims.get(refreshKey)) {
+      return tooMany('This summary was already regenerated in the last hour. The saved summary is still available.', retryAfter);
+    }
+
+    const userPrefix = `user/${window}/${submitterSlug(user.email)}`;
+    let granted = false;
+    for (let slot = 0; slot < USER_GENERATIONS_PER_WINDOW && !granted; slot += 1) {
+      const slotKey = `${userPrefix}/${slot}`;
+      if (await claims.get(slotKey)) continue;
+      granted = await claim(claims, slotKey, record);
+    }
+    if (!granted) {
+      return tooMany('You have generated too many AI summaries in the last hour. Try again later.', retryAfter);
+    }
+
+    if (refresh && !(await claim(claims, refreshKey, record))) {
+      return tooMany('This summary was already regenerated in the last hour. The saved summary is still available.', retryAfter);
+    }
+
+    return await call();
+  } finally {
+    generating.delete(cacheKey);
+  }
 }
 
 export default async (req, context) => {
@@ -132,7 +212,11 @@ async function handleDepartment({ user, department, period, refresh, submitter }
     history,
   });
 
-  const result = await generate(DEPT_SYSTEM, prompt);
+  const result = await limitedGeneration(
+    { user, cacheKey: key, refresh },
+    () => generate(DEPT_SYSTEM, prompt),
+  );
+  if (result instanceof Response) return result;
   if (!result.ok) return json({ ok: false, error: result.error }, 502);
 
   const insight = {
@@ -156,7 +240,7 @@ async function handleDepartment({ user, department, period, refresh, submitter }
 
 async function handleManagement({ user, period, refresh }) {
   if (!isManagement(user)) return forbidden();
-  if (!period) return badRequest('A period is required, e.g. 2026-W34.');
+  if (!isValidPeriod('weekly', period)) return badRequest('Period must look like 2026-W34.');
 
   const key = `management/${period}.json`;
   const blobs = store();
@@ -201,7 +285,11 @@ async function handleManagement({ user, period, refresh }) {
   }
 
   const prompt = buildManagementPrompt({ period, snapshots, missing });
-  const result = await generate(MGMT_SYSTEM, prompt, 900);
+  const result = await limitedGeneration(
+    { user, cacheKey: key, refresh },
+    () => generate(MGMT_SYSTEM, prompt, 900),
+  );
+  if (result instanceof Response) return result;
   if (!result.ok) return json({ ok: false, error: result.error }, 502);
 
   const insight = {
