@@ -19,6 +19,7 @@
  *     failure mode here is a ticket everyone quietly stopped looking at.
  */
 
+import { randomBytes } from 'node:crypto';
 import { getStore } from '@netlify/blobs';
 
 export const TICKET_STATUS = ['open', 'in_progress', 'awaiting_client', 'resolved', 'closed'];
@@ -42,20 +43,39 @@ export function ticketStore() {
 /* IDs                                                                 */
 /* ------------------------------------------------------------------ */
 
+const COUNTER_ATTEMPTS = 25;
+const CREATE_ATTEMPTS = 5;
+
+function randomId() {
+  return `TKT-R${randomBytes(6).toString('hex').toUpperCase()}`;
+}
+
 /**
- * Human-referenceable sequential ids (TKT-0001). Volume here is low enough
- * that a counter blob is safe; if the counter is ever unreadable we fall back
- * to a timestamp id rather than risk overwriting an existing ticket.
+ * Human-referenceable sequential ids (TKT-0001). Blob get/set are separate
+ * requests, so the counter is advanced with a conditional write against the
+ * etag that was read: two concurrent creates can never both commit the same
+ * value. If the counter is unreadable or stays contended we fall back to a
+ * random id; createTicket still refuses to write over an existing key.
  */
 async function nextId(blobs) {
   try {
-    const cur = await blobs.get('_counter', { type: 'json' }).catch(() => null);
-    const n = (cur?.value || 0) + 1;
-    await blobs.setJSON('_counter', { value: n });
-    return `TKT-${String(n).padStart(4, '0')}`;
+    for (let attempt = 0; attempt < COUNTER_ATTEMPTS; attempt++) {
+      const cur = await blobs.getWithMetadata('_counter', { type: 'json' });
+      // Without an etag the write below would be unconditional.
+      if (cur && !cur.etag) break;
+      const n = (cur?.data?.value || 0) + 1;
+      const { modified } = await blobs.setJSON(
+        '_counter',
+        { value: n },
+        cur ? { onlyIfMatch: cur.etag } : { onlyIfNew: true },
+      );
+      if (modified) return `TKT-${String(n).padStart(4, '0')}`;
+      await new Promise((resolve) => setTimeout(resolve, Math.random() * 10 * (attempt + 1)));
+    }
   } catch {
-    return `TKT-T${Date.now().toString(36).toUpperCase()}`;
+    // fall through to a random id
   }
+  return randomId();
 }
 
 /* ------------------------------------------------------------------ */
@@ -117,11 +137,10 @@ export function applyAutoEscalation(ticket, now = Date.now()) {
 
 export async function createTicket({ client, subject, description, origin_department, priority, user }) {
   const blobs = store();
-  const id = await nextId(blobs);
   const nowIso = new Date().toISOString();
 
   const ticket = {
-    id,
+    id: null,
     client: client || null,
     subject,
     description: description || null,
@@ -144,8 +163,14 @@ export async function createTicket({ client, subject, description, origin_depart
     }],
   };
 
-  await blobs.setJSON(`tickets/${id}.json`, ticket);
-  return ticket;
+  // A ticket key is only ever written if absent, so even a reset counter or a
+  // colliding fallback id cannot replace an existing ticket.
+  for (let attempt = 0; attempt < CREATE_ATTEMPTS; attempt++) {
+    ticket.id = attempt === 0 ? await nextId(blobs) : randomId();
+    const { modified } = await blobs.setJSON(`tickets/${ticket.id}.json`, ticket, { onlyIfNew: true });
+    if (modified) return ticket;
+  }
+  throw new Error('Could not allocate a free ticket id.');
 }
 
 export async function getTicket(id) {
