@@ -6,6 +6,41 @@
 [functions]
   node_bundler = "esbuild"
 
+# The retired static dashboard baked payroll, revenue and client figures into
+# the page with no sign-in. Those figures are only available through the
+# role-gated /api/reports now. These rules are forced so the old paths stay
+# dead even if a copy of that file lands in the publish directory again; they
+# must stay above the catch-all, since the first matching rule wins.
+[[redirects]]
+  from = "/dashboard.html"
+  to = "/index.html"
+  status = 404
+  force = true
+
+[[redirects]]
+  from = "/dashboard"
+  to = "/index.html"
+  status = 404
+  force = true
+
+[[redirects]]
+  from = "/dashboard/*"
+  to = "/index.html"
+  status = 404
+  force = true
+
+[[redirects]]
+  from = "/archive/*"
+  to = "/index.html"
+  status = 404
+  force = true
+
+[[redirects]]
+  from = "/tmp/*"
+  to = "/index.html"
+  status = 404
+  force = true
+
 # Single-page app: every non-API, non-asset path serves the shell and lets
 # the client router decide what to show. `force = false` means real files
 # (CSS, JS, images) are still served directly.
