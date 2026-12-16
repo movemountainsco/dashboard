@@ -43,6 +43,23 @@ export function ticketStore() {
 /* ------------------------------------------------------------------ */
 
 /**
+ * Only ids this module mints (TKT-0001, or the TKT-T<base36> fallback) are
+ * accepted. Ids are interpolated into a blob key that the blobs client puts in
+ * a URL path, so anything else (slashes, dot segments, ?, #, %) must never
+ * reach it.
+ */
+const TICKET_ID = /^TKT-[0-9A-Z]{4,32}$/;
+
+export function isTicketId(id) {
+  return typeof id === 'string' && TICKET_ID.test(id);
+}
+
+function ticketKey(id) {
+  if (!isTicketId(id)) throw new Error('Invalid ticket id.');
+  return `tickets/${id}.json`;
+}
+
+/**
  * Human-referenceable sequential ids (TKT-0001). Volume here is low enough
  * that a counter blob is safe; if the counter is ever unreadable we fall back
  * to a timestamp id rather than risk overwriting an existing ticket.
@@ -144,17 +161,19 @@ export async function createTicket({ client, subject, description, origin_depart
     }],
   };
 
-  await blobs.setJSON(`tickets/${id}.json`, ticket);
+  await blobs.setJSON(ticketKey(id), ticket);
   return ticket;
 }
 
 export async function getTicket(id) {
+  if (!isTicketId(id)) return null;
+  const key = ticketKey(id);
   const blobs = store();
-  const t = await blobs.get(`tickets/${id}.json`, { type: 'json' }).catch(() => null);
+  const t = await blobs.get(key, { type: 'json' }).catch(() => null);
   if (!t) return null;
 
   const { ticket, changed } = applyAutoEscalation(t);
-  if (changed) await blobs.setJSON(`tickets/${id}.json`, ticket);
+  if (changed) await blobs.setJSON(key, ticket);
   return ticket;
 }
 
@@ -190,6 +209,8 @@ export async function listTickets({ department, status, openOnly } = {}) {
  * assignment; everything is recorded in the audit trail.
  */
 export async function updateTicket({ id, changes, note, user }) {
+  if (!isTicketId(id)) return null;
+  const key = ticketKey(id);
   const blobs = store();
   const existing = await getTicket(id);
   if (!existing) return null;
@@ -249,7 +270,7 @@ export async function updateTicket({ id, changes, note, user }) {
   }
 
   next.updates = updates;
-  await blobs.setJSON(`tickets/${id}.json`, next);
+  await blobs.setJSON(key, next);
   return next;
 }
 

@@ -25,7 +25,7 @@ import {
 } from '../lib/auth.mjs';
 import { DEPARTMENTS } from '../lib/schema.mjs';
 import {
-  createTicket, getTicket, listTickets, updateTicket, summarise,
+  createTicket, getTicket, listTickets, updateTicket, summarise, isTicketId,
   TICKET_PRIORITY, ESCALATION_DAYS,
 } from '../lib/tickets.mjs';
 
@@ -62,6 +62,7 @@ async function handleGet(req, user) {
   const wantSummary = url.searchParams.get('summary') === 'true';
 
   if (id) {
+    if (!isTicketId(id)) return badRequest('Unknown ticket id.');
     const ticket = await getTicket(id);
     if (!ticket) return json({ error: `No ticket ${id}.` }, 404);
     return json({ ticket });
@@ -128,6 +129,7 @@ async function handleCreate(body, user) {
 
 async function handleUpdate(body, user) {
   const { id, changes = {}, note } = body;
+  if (!isTicketId(id)) return badRequest('Unknown ticket id.');
 
   const existing = await getTicket(id);
   if (!existing) return json({ error: `No ticket ${id}.` }, 404);
