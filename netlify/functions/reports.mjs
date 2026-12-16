@@ -44,6 +44,9 @@ async function handleGet(req, user) {
   const who = mine ? user.email : submitter;
 
   if (period) {
+    if (!isValidPeriod(DEPARTMENTS[department].cadence, period)) {
+      return badRequest('Unknown period.');
+    }
     // Per-person department with no specific person asked for: return every
     // planner's report for that week rather than arbitrarily picking one.
     if (isPerPerson(department) && !who) {

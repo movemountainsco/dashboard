@@ -156,7 +156,9 @@ async function handleDepartment({ user, department, period, refresh, submitter }
 
 async function handleManagement({ user, period, refresh }) {
   if (!isManagement(user)) return forbidden();
-  if (!period) return badRequest('A period is required, e.g. 2026-W34.');
+  if (!isValidPeriod('weekly', period) && !isValidPeriod('monthly', period)) {
+    return badRequest('A period is required, e.g. 2026-W34.');
+  }
 
   const key = `management/${period}.json`;
   const blobs = store();
