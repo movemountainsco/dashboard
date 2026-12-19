@@ -19,6 +19,7 @@
  *     failure mode here is a ticket everyone quietly stopped looking at.
  */
 
+import { createHash } from 'node:crypto';
 import { getStore } from '@netlify/blobs';
 
 export const TICKET_STATUS = ['open', 'in_progress', 'awaiting_client', 'resolved', 'closed'];
@@ -29,6 +30,44 @@ export const TICKET_PRIORITY = ['low', 'normal', 'high', 'urgent'];
 export const ESCALATION_LEVELS = ['department', 'planning', 'management'];
 
 export const ESCALATION_DAYS = Number(process.env.TICKET_ESCALATION_DAYS || 14);
+
+/**
+ * The pool is shared by every department, so one account must not be able to
+ * grow it without bound or make each list read an unbounded number of blobs.
+ */
+export const FIELD_LIMITS = {
+  client: 200,
+  subject: 200,
+  description: 5000,
+  note: 2000,
+};
+export const DAILY_CREATE_LIMIT = Math.max(
+  1,
+  Number(process.env.TICKET_DAILY_CREATE_LIMIT) || 20,
+);
+export const DEFAULT_PAGE_SIZE = 50;
+export const MAX_PAGE_SIZE = 100;
+
+export class TicketLimitError extends Error {
+  constructor(message, status = 400) {
+    super(message);
+    this.status = status;
+  }
+}
+
+/**
+ * Checks the free-text fields present on `fields` against FIELD_LIMITS.
+ * Returns an error message, or null when every supplied field is acceptable.
+ */
+export function ticketFieldError(fields) {
+  for (const [name, max] of Object.entries(FIELD_LIMITS)) {
+    const value = fields[name];
+    if (value == null) continue;
+    if (typeof value !== 'string') return `${name} must be text.`;
+    if (value.length > max) return `${name} must be ${max} characters or fewer.`;
+  }
+  return null;
+}
 
 function store() {
   return getStore({ name: 'tickets', consistency: 'strong' });
@@ -115,8 +154,45 @@ export function applyAutoEscalation(ticket, now = Date.now()) {
 /* CRUD                                                                */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Reserve one of the user's ticket creates for today. Each create claims its
+ * own slot blob with a create-only write, so concurrent requests cannot share
+ * a slot and no user gets more than DAILY_CREATE_LIMIT creates per UTC day.
+ */
+async function claimCreateSlot(blobs, user, now = Date.now()) {
+  const day = new Date(now).toISOString().slice(0, 10);
+  const who = createHash('sha256')
+    .update(String(user?.email || 'unknown').toLowerCase())
+    .digest('hex')
+    .slice(0, 32);
+  const prefix = `_quota/${day}/${who}/`;
+
+  const { blobs: used } = await blobs.list({ prefix });
+  for (let n = used.length; n < DAILY_CREATE_LIMIT; n += 1) {
+    const { modified } = await blobs.setJSON(
+      `${prefix}${n}`,
+      { at: new Date(now).toISOString() },
+      { onlyIfNew: true },
+    );
+    if (modified) return true;
+  }
+  return false;
+}
+
 export async function createTicket({ client, subject, description, origin_department, priority, user }) {
+  if (typeof subject !== 'string' || !subject.trim()) {
+    throw new TicketLimitError('A ticket needs a subject.');
+  }
+  const invalid = ticketFieldError({ client, subject, description });
+  if (invalid) throw new TicketLimitError(invalid);
+
   const blobs = store();
+  if (!(await claimCreateSlot(blobs, user))) {
+    throw new TicketLimitError(
+      `You can open at most ${DAILY_CREATE_LIMIT} tickets per day.`,
+      429,
+    );
+  }
   const id = await nextId(blobs);
   const nowIso = new Date().toISOString();
 
@@ -158,31 +234,76 @@ export async function getTicket(id) {
   return ticket;
 }
 
+export const TICKET_ID_PATTERN = /^TKT-[A-Z0-9]{1,20}$/;
+
+function ticketKey(id) {
+  return `tickets/${id}.json`;
+}
+
+function idFromKey(key) {
+  return key.slice('tickets/'.length, -'.json'.length);
+}
+
+/** Sequential ids newest first, then any timestamp fallback ids. */
+function compareKeysNewestFirst(a, b) {
+  const na = /^tickets\/TKT-(\d+)\.json$/.exec(a);
+  const nb = /^tickets\/TKT-(\d+)\.json$/.exec(b);
+  if (na && nb) return Number(nb[1]) - Number(na[1]);
+  if (na) return -1;
+  if (nb) return 1;
+  if (a === b) return 0;
+  return a < b ? 1 : -1;
+}
+
 /**
- * Every ticket, newest first. Auto-escalation is evaluated on read and
- * persisted when it flips, so no scheduled job is needed.
+ * One page of tickets, newest first. At most `limit` ticket bodies are read
+ * per call; filters apply within that page, so callers follow `next_cursor`
+ * (the id of the last ticket scanned) until it is null. Auto-escalation is
+ * evaluated on read and persisted when it flips, so no scheduled job is needed.
  */
-export async function listTickets({ department, status, openOnly } = {}) {
+export async function listTickets({
+  department, status, openOnly, limit = DEFAULT_PAGE_SIZE, cursor,
+} = {}) {
   const blobs = store();
   const { blobs: entries } = await blobs.list({ prefix: 'tickets/' });
 
-  const out = [];
-  for (const e of entries) {
-    const t = await blobs.get(e.key, { type: 'json' }).catch(() => null);
-    if (!t) continue;
-
-    const { ticket, changed } = applyAutoEscalation(t);
-    if (changed) await blobs.setJSON(e.key, ticket);
-
-    if (department && ticket.origin_department !== department) continue;
-    if (status && ticket.status !== status) continue;
-    if (openOnly && !isOpen(ticket)) continue;
-
-    out.push(ticket);
+  let keys = entries
+    .map((e) => e.key)
+    .filter((key) => key.endsWith('.json'))
+    .sort(compareKeysNewestFirst);
+  if (cursor) {
+    const after = ticketKey(cursor);
+    keys = keys.filter((key) => compareKeysNewestFirst(key, after) > 0);
   }
 
+  const size = Math.min(
+    Math.max(1, Math.floor(Number(limit)) || DEFAULT_PAGE_SIZE),
+    MAX_PAGE_SIZE,
+  );
+  const page = keys.slice(0, size);
+
+  const read = await Promise.all(page.map(async (key) => {
+    const t = await blobs.get(key, { type: 'json' }).catch(() => null);
+    if (!t) return null;
+
+    const { ticket, changed } = applyAutoEscalation(t);
+    if (changed) await blobs.setJSON(key, ticket);
+    return ticket;
+  }));
+
+  const out = read.filter((ticket) => {
+    if (!ticket) return false;
+    if (department && ticket.origin_department !== department) return false;
+    if (status && ticket.status !== status) return false;
+    if (openOnly && !isOpen(ticket)) return false;
+    return true;
+  });
+
   out.sort((a, b) => (a.opened_at < b.opened_at ? 1 : -1));
-  return out;
+  return {
+    tickets: out,
+    next_cursor: keys.length > size ? idFromKey(page[page.length - 1]) : null,
+  };
 }
 
 /**
@@ -190,6 +311,9 @@ export async function listTickets({ department, status, openOnly } = {}) {
  * assignment; everything is recorded in the audit trail.
  */
 export async function updateTicket({ id, changes, note, user }) {
+  const invalid = ticketFieldError({ note });
+  if (invalid) throw new TicketLimitError(invalid);
+
   const blobs = store();
   const existing = await getTicket(id);
   if (!existing) return null;
