@@ -1,11 +1,16 @@
 /**
  * /api/tickets
  *
- *   GET  /api/tickets                        -> the whole pool, newest first
+ *   GET  /api/tickets                        -> one page of the pool, newest first
  *   GET  /api/tickets?department=photo       -> tickets Photo raised
  *   GET  /api/tickets?openOnly=true          -> open only
  *   GET  /api/tickets?id=TKT-0001            -> one ticket, full audit trail
  *   GET  /api/tickets?summary=true           -> counts for dashboards
+ *
+ * Lists are paged: `limit` (default 50, max 100) tickets are scanned per call
+ * and filters apply within that page. Pass the returned `next_cursor` as
+ * `cursor` to continue; it is null on the last page. `summary` covers the
+ * tickets returned by that call.
  *
  *   POST /api/tickets  { client, subject, description, origin_department, priority }
  *   POST /api/tickets  { id, changes: {...}, note }   -> update / close / escalate
@@ -25,8 +30,8 @@ import {
 } from '../lib/auth.mjs';
 import { DEPARTMENTS } from '../lib/schema.mjs';
 import {
-  createTicket, getTicket, listTickets, updateTicket, summarise,
-  TICKET_PRIORITY, ESCALATION_DAYS,
+  createTicket, getTicket, listTickets, updateTicket, summarise, ticketFieldError,
+  TICKET_PRIORITY, ESCALATION_DAYS, TICKET_ID_PATTERN, TicketLimitError,
 } from '../lib/tickets.mjs';
 
 /**
@@ -71,12 +76,25 @@ async function handleGet(req, user) {
     return badRequest('Unknown department.');
   }
 
-  const tickets = await listTickets({ department, status, openOnly });
+  const cursor = url.searchParams.get('cursor') || undefined;
+  if (cursor && !TICKET_ID_PATTERN.test(cursor)) {
+    return badRequest('Unknown cursor.');
+  }
+  const limitParam = url.searchParams.get('limit');
+  const limit = limitParam == null ? undefined : Number(limitParam);
+  if (limit !== undefined && !(Number.isInteger(limit) && limit > 0)) {
+    return badRequest('limit must be a positive whole number.');
+  }
+
+  const { tickets, next_cursor } = await listTickets({
+    department, status, openOnly, limit, cursor,
+  });
 
   if (wantSummary) {
     return json({
       summary: summarise(tickets),
       escalation_days: ESCALATION_DAYS,
+      next_cursor,
     });
   }
 
@@ -84,6 +102,7 @@ async function handleGet(req, user) {
     tickets,
     summary: summarise(tickets),
     escalation_days: ESCALATION_DAYS,
+    next_cursor,
   });
 }
 
@@ -105,9 +124,11 @@ async function handlePost(req, user) {
 async function handleCreate(body, user) {
   const { client, subject, description, origin_department, priority } = body;
 
-  if (!subject || !String(subject).trim()) {
+  if (typeof subject !== 'string' || !subject.trim()) {
     return badRequest('A ticket needs a subject.');
   }
+  const invalid = ticketFieldError({ client, subject, description });
+  if (invalid) return badRequest(invalid);
   if (!origin_department || !DEPARTMENTS[origin_department]) {
     return badRequest('A ticket needs a valid originating department.');
   }
@@ -120,10 +141,15 @@ async function handleCreate(body, user) {
     return badRequest(`Priority must be one of: ${TICKET_PRIORITY.join(', ')}.`);
   }
 
-  const ticket = await createTicket({
-    client, subject, description, origin_department, priority, user,
-  });
-  return json({ ticket, ok: true }, 201);
+  try {
+    const ticket = await createTicket({
+      client, subject, description, origin_department, priority, user,
+    });
+    return json({ ticket, ok: true }, 201);
+  } catch (err) {
+    if (err instanceof TicketLimitError) return json({ error: err.message }, err.status);
+    throw err;
+  }
 }
 
 async function handleUpdate(body, user) {
