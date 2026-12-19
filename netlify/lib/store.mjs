@@ -28,6 +28,8 @@
 import { getStore } from '@netlify/blobs';
 import { seed } from './seed.mjs';
 import { DEPARTMENTS, withDerived } from './schema.mjs';
+import { isValidPeriod } from './periods.mjs';
+import { MAX_REPORT_BYTES, reportDataBytes } from './report-data.mjs';
 
 const STORE_NAME = 'mmc-reports';
 
@@ -164,31 +166,68 @@ export async function listReportsForPeriod(department, period) {
  * person per period, not one per period.
  */
 export async function listReports(department, { submitter } = {}) {
-  const byKey = new Map();
+  const { reports } = await listReportsPage(department, { submitter });
+  return reports;
+}
 
-  for (const [period, record] of Object.entries(seedFor(department))) {
+/**
+ * One page of a department's reports, newest period first.
+ *
+ * Pages are cut on period boundaries: `limit` is a number of periods, and
+ * `before` returns only periods older than the given key. `nextBefore` is
+ * the cursor for the following page, or null on the last page. Only the
+ * blobs for the periods on this page are downloaded. Keys whose period is
+ * not a real, non-future period for the department's cadence are ignored.
+ */
+export async function listReportsPage(department, { submitter, before, limit } = {}) {
+  const cadence = DEPARTMENTS[department]?.cadence;
+  const want = submitter ? submitterSlug(submitter) : null;
+  const keep = (period) => isValidPeriod(cadence, period) && (!before || period < before);
+
+  const seedRecords = Object.entries(seedFor(department))
+    .filter(([period]) => keep(period));
+
+  const { blobs } = await store().list({ prefix: `${department}/` });
+  const liveKeys = blobs
+    .map(({ key }) => ({ key, ...parseKey(department, key) }))
+    .filter(({ period, slug }) => keep(period)
+      && (!want || !isPerPerson(department) || slug === want));
+
+  const periods = [...new Set([
+    ...seedRecords.map(([period]) => period),
+    ...liveKeys.map(({ period }) => period),
+  ])].sort().reverse();
+
+  const page = limit ? periods.slice(0, limit) : periods;
+  const onPage = new Set(page);
+  const nextBefore = page.length < periods.length ? page[page.length - 1] : null;
+
+  const byKey = new Map();
+  for (const [period, record] of seedRecords) {
+    if (!onPage.has(period)) continue;
     const full = { ...record, department, period, source: 'jotform' };
     byKey.set(recordKey(full), full);
   }
 
-  const { blobs } = await store().list({ prefix: `${department}/` });
   await Promise.all(
-    blobs.map(async ({ key }) => {
-      const record = await store().get(key, { type: 'json' });
-      if (record) byKey.set(recordKey(record), record);
-    }),
+    liveKeys
+      .filter(({ period }) => onPage.has(period))
+      .map(async ({ key }) => {
+        const record = await store().get(key, { type: 'json' });
+        if (record) byKey.set(recordKey(record), record);
+      }),
   );
 
   let out = [...byKey.values()];
 
-  if (submitter) {
-    const want = submitterSlug(submitter);
+  if (want) {
     out = out.filter((r) => submitterSlug(r.submittedBy) === want);
   }
 
-  return out
+  const reports = out
     .map(hydrate)
     .sort((a, b) => (a.period < b.period ? 1 : -1));
+  return { reports, nextBefore };
 }
 
 /** Just the period keys that exist for a department (cheap — no body reads). */
@@ -250,6 +289,13 @@ export async function listPeriodStatus(department) {
 
 /** Create or overwrite a report. */
 export async function putReport({ department, period, data, user }) {
+  if (!isValidPeriod(DEPARTMENTS[department]?.cadence, period)) {
+    throw new Error(`Invalid period for ${department}: ${period}`);
+  }
+  if (reportDataBytes(data) > MAX_REPORT_BYTES) {
+    throw new Error(`Report data exceeds ${MAX_REPORT_BYTES} bytes.`);
+  }
+
   const key = blobKey(department, period, user?.email);
   const existing = await store().get(key, { type: 'json' });
 

@@ -25,6 +25,7 @@ import {
 import { DEPARTMENTS } from '../lib/schema.mjs';
 import { isValidPeriod, periodKeyFor } from '../lib/periods.mjs';
 import { getReport, putReport } from '../lib/store.mjs';
+import { cleanReportData } from '../lib/report-data.mjs';
 
 const MAX_ROWS = 500;
 
@@ -101,6 +102,13 @@ export default async (req, context) => {
 
     if (Object.keys(clean).length === 0) {
       result.reason = `No recognised fields. Unknown keys: ${unknown.join(', ') || 'none'}`;
+      results.push(result);
+      continue;
+    }
+
+    const checked = cleanReportData(dept, clean);
+    if (checked.error) {
+      result.reason = checked.error;
       results.push(result);
       continue;
     }

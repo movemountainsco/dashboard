@@ -1,7 +1,8 @@
 /**
  * /api/reports
  *
- *   GET  /api/reports?department=payroll              -> all reports, newest first
+ *   GET  /api/reports?department=payroll              -> newest page of reports
+ *   GET  /api/reports?department=payroll&before=2025-W10 -> next (older) page
  *   GET  /api/reports?department=payroll&period=2026-W34 -> one report
  *   POST /api/reports  { department, period, data }   -> create or update
  *
@@ -13,10 +14,14 @@ import {
   getUser, canRead, canWrite, json, unauthorized, forbidden, badRequest,
 } from '../lib/auth.mjs';
 import { DEPARTMENTS } from '../lib/schema.mjs';
-import { isValidPeriod } from '../lib/periods.mjs';
+import { isFilingPeriod } from '../lib/periods.mjs';
+import { cleanReportData } from '../lib/report-data.mjs';
 import {
-  getReport, listReports, listReportsForPeriod, putReport, isPerPerson,
+  getReport, listReportsPage, listReportsForPeriod, putReport, isPerPerson,
 } from '../lib/store.mjs';
+
+/** Periods returned per history page. Follow `nextBefore` for older ones. */
+const HISTORY_PAGE_PERIODS = 52;
 
 export default async (req, context) => {
   const user = getUser(context);
@@ -54,8 +59,17 @@ async function handleGet(req, user) {
     return json({ report });
   }
 
-  const reports = await listReports(department, { submitter: who });
-  return json({ reports, perPerson: isPerPerson(department) });
+  const before = url.searchParams.get('before');
+  if (before !== null && !/^\d{4}-(W\d{2}|\d{2})$/.test(before)) {
+    return badRequest('`before` must be a period key.');
+  }
+
+  const { reports, nextBefore } = await listReportsPage(department, {
+    submitter: who,
+    before: before || undefined,
+    limit: HISTORY_PAGE_PERIODS,
+  });
+  return json({ reports, nextBefore, perPerson: isPerPerson(department) });
 }
 
 async function handlePost(req, user) {
@@ -74,24 +88,19 @@ async function handlePost(req, user) {
   if (!canWrite(user, department)) return forbidden();
 
   const dept = DEPARTMENTS[department];
-  if (!isValidPeriod(dept.cadence, period)) {
+  if (!isFilingPeriod(dept.cadence, period)) {
     return badRequest(
       dept.cadence === 'monthly'
-        ? 'Period must look like 2026-08.'
-        : 'Period must look like 2026-W34.',
+        ? 'Period must be a month from the last two years, e.g. 2026-08.'
+        : 'Period must be a week from the last two years, e.g. 2026-W34.',
     );
   }
-  if (!data || typeof data !== 'object' || Array.isArray(data)) {
-    return badRequest('Missing report data.');
-  }
 
-  // Only accept keys the schema knows about. Stops a stale or tampered
-  // client from writing junk into the store.
-  const allowed = new Set(dept.fields.map((f) => f.key));
-  const clean = {};
-  for (const [k, v] of Object.entries(data)) {
-    if (allowed.has(k)) clean[k] = v;
-  }
+  // Only accept keys the schema knows about, with bounded values. Stops a
+  // stale or tampered client from writing junk into the store.
+  const checked = cleanReportData(dept, data);
+  if (checked.error) return badRequest(checked.error);
+  const clean = checked.data;
 
   const missing = dept.fields
     .filter((f) => f.required)
