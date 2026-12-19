@@ -10,8 +10,9 @@
  *   POST /api/tickets  { client, subject, description, origin_department, priority }
  *   POST /api/tickets  { id, changes: {...}, note }   -> update / close / escalate
  *
- * The pool is shared: every authenticated user can READ every ticket, because
- * a department cannot report on what it cannot see. Writes are narrower.
+ * The pool is shared: every user with a department or management role can
+ * READ every ticket, because a department cannot report on what it cannot
+ * see. Accounts with no recognised role get nothing. Writes are narrower.
  *
  * Who can write to a ticket (agreed with Sean — either side can close):
  *   - the department that raised it
@@ -21,7 +22,7 @@
 
 import {
   getUser, json, unauthorized, forbidden, badRequest,
-  isManagement, readableDepartments, writableDepartments,
+  isManagement, hasAnyAccess, writableDepartments,
 } from '../lib/auth.mjs';
 import { DEPARTMENTS } from '../lib/schema.mjs';
 import {
@@ -45,6 +46,10 @@ function canWriteTicket(user, ticket) {
 export default async (req, context) => {
   const user = getUser(context);
   if (!user) return unauthorized();
+  // Reads also persist auto-escalation, so this must run before any store access.
+  if (!hasAnyAccess(user)) {
+    return forbidden('Your account has not been assigned to a department yet.');
+  }
 
   if (req.method === 'GET') return handleGet(req, user);
   if (req.method === 'POST') return handlePost(req, user);
