@@ -7,7 +7,9 @@
  * a waterfall of requests.
  */
 
-import { getUser, isManagement, readableDepartments, writableDepartments, json, unauthorized } from '../lib/auth.mjs';
+import {
+  getUser, isManagement, hasAnyAccess, readableDepartments, writableDepartments, json, unauthorized,
+} from '../lib/auth.mjs';
 import { serializableSchema } from '../lib/schema.mjs';
 import { currentDuePeriod } from '../lib/periods.mjs';
 import { DEPARTMENTS } from '../lib/schema.mjs';
@@ -34,7 +36,7 @@ export default async (req, context) => {
     schema: serializableSchema(),
     // Surfaced so we can spot a mis-provisioned account instead of showing
     // someone a blank app with no explanation.
-    hasNoAccess: readable.length === 0,
+    hasNoAccess: !hasAnyAccess(user),
   });
 };
 

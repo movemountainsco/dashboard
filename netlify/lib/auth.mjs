@@ -53,6 +53,15 @@ export function readableDepartments(user) {
 }
 
 /**
+ * Whether this user holds any recognised role. A signed-in account with none
+ * (self-registered, or invited but not yet assigned) sees nothing: the
+ * frontend shows the no-role screen and the APIs refuse it.
+ */
+export function hasAnyAccess(user) {
+  return readableDepartments(user).length > 0;
+}
+
+/**
  * Departments this user may WRITE.
  *
  * Deliberately the same as read access, including for management: Sean and
