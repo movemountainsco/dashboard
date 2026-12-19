@@ -370,11 +370,25 @@ function bindCells() {
 
 /* ---------- Department view ---------- */
 
+/** Every report for a department, newest first, following history pages. */
+async function fetchHistory(key) {
+  const reports = [];
+  let before = null;
+  do {
+    const params = new URLSearchParams({ department: key });
+    if (before) params.set('before', before);
+    const page = await api(`/api/reports?${params}`);
+    reports.push(...page.reports);
+    before = page.nextBefore || null;
+  } while (before);
+  return reports;
+}
+
 async function renderDepartment(key) {
   loading();
   const dept = state.session.schema[key];
-  const [{ reports }, compliance] = await Promise.all([
-    api(`/api/reports?department=${encodeURIComponent(key)}`),
+  const [reports, compliance] = await Promise.all([
+    fetchHistory(key),
     state.compliance ? Promise.resolve(state.compliance) : api('/api/compliance?weeks=12'),
   ]);
   state.compliance = compliance;

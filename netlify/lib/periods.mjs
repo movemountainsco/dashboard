@@ -133,10 +133,47 @@ export function recentPeriods(cadence, count, now = new Date()) {
   return out;
 }
 
-/** Validate a period key's shape. */
-export function isValidPeriod(cadence, key) {
+/** Earliest year any period key may name. */
+export const MIN_PERIOD_YEAR = 2000;
+
+/**
+ * How far back a department user may file, counted back from the current
+ * due period. Matches the backfill picker in the browser plus one period of
+ * slack for clock skew between the browser and the server.
+ */
+export const FILING_WINDOW = { weekly: 104, monthly: 24 };
+
+/** Number of ISO weeks (52 or 53) in an ISO week-year. */
+export function isoWeeksInYear(year) {
+  return isoWeekParts(new Date(Date.UTC(year, 11, 28))).week;
+}
+
+/**
+ * A period key that names a real week/month from MIN_PERIOD_YEAR up to and
+ * including the period in progress. Keys sort lexically in time order.
+ */
+export function isValidPeriod(cadence, key, now = new Date()) {
   if (typeof key !== 'string') return false;
-  return cadence === 'monthly'
-    ? /^\d{4}-\d{2}$/.test(key)
-    : /^\d{4}-W\d{2}$/.test(key);
+  if (cadence === 'monthly') {
+    const m = /^(\d{4})-(\d{2})$/.exec(key);
+    if (!m) return false;
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    if (year < MIN_PERIOD_YEAR || month < 1 || month > 12) return false;
+  } else {
+    const m = /^(\d{4})-W(\d{2})$/.exec(key);
+    if (!m) return false;
+    const year = Number(m[1]);
+    const week = Number(m[2]);
+    if (year < MIN_PERIOD_YEAR || week < 1 || week > isoWeeksInYear(year)) return false;
+  }
+  return key <= periodKeyFor(cadence, now);
+}
+
+/** A valid period that a department user may still file or edit. */
+export function isFilingPeriod(cadence, key, now = new Date()) {
+  if (!isValidPeriod(cadence, key, now)) return false;
+  const window = cadence === 'monthly' ? FILING_WINDOW.monthly : FILING_WINDOW.weekly;
+  const oldest = shiftPeriod(cadence, currentDuePeriod(cadence, now), -window);
+  return key >= oldest;
 }

@@ -132,8 +132,9 @@ The period that's "due" is always the **last completed one** — on any day in w
 lands in the right bucket.
 
 To fill in a missed week: open the department, click any missing period in the
-amber banner (or any red square on the management grid) and submit it. There's no
-deadline lockout — a gap from three months ago can still be filled.
+amber banner (or any red square on the management grid) and submit it. Any period
+from the last two years (104 weeks / 24 months) can still be filled or edited;
+anything older goes through the import below.
 
 ---
 
