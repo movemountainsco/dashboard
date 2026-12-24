@@ -11,6 +11,7 @@
     "@netlify/blobs": "^11.0.1"
   },
   "scripts": {
-    "dev": "netlify dev"
+    "dev": "netlify dev",
+    "test": "node --test"
   }
 }

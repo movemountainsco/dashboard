@@ -26,7 +26,7 @@ import {
 import { DEPARTMENTS } from '../lib/schema.mjs';
 import {
   createTicket, getTicket, listTickets, updateTicket, summarise,
-  TICKET_PRIORITY, ESCALATION_DAYS,
+  TICKET_PRIORITY, ESCALATION_DAYS, TicketForbiddenError, TicketConflictError,
 } from '../lib/tickets.mjs';
 
 /**
@@ -126,31 +126,32 @@ async function handleCreate(body, user) {
   return json({ ticket, ok: true }, 201);
 }
 
+/** Only management may de-escalate. Anyone on the ticket may escalate. */
+function lowersManagementEscalation(user, ticket, changes) {
+  return !!changes.escalation_level
+    && ticket.escalation_level === 'management'
+    && changes.escalation_level !== 'management'
+    && !isManagement(user);
+}
+
 async function handleUpdate(body, user) {
   const { id, changes = {}, note } = body;
-
-  const existing = await getTicket(id);
-  if (!existing) return json({ error: `No ticket ${id}.` }, 404);
-  if (!canWriteTicket(user, existing)) return forbidden();
 
   if (!note && !Object.keys(changes).length) {
     return badRequest('Nothing to update — supply changes, a note, or both.');
   }
 
-  // Only management may de-escalate. Anyone on the ticket may escalate.
-  if (
-    changes.escalation_level
-    && existing.escalation_level === 'management'
-    && changes.escalation_level !== 'management'
-    && !isManagement(user)
-  ) {
-    return forbidden();
-  }
+  // Checked by updateTicket against the exact version it writes back.
+  const authorize = (ticket) => canWriteTicket(user, ticket)
+    && !lowersManagementEscalation(user, ticket, changes);
 
   try {
-    const ticket = await updateTicket({ id, changes, note, user });
+    const ticket = await updateTicket({ id, changes, note, user, authorize });
+    if (!ticket) return json({ error: `No ticket ${id}.` }, 404);
     return json({ ticket, ok: true });
   } catch (err) {
+    if (err instanceof TicketForbiddenError) return forbidden();
+    if (err instanceof TicketConflictError) return json({ error: err.message }, 409);
     return badRequest(err.message);
   }
 }
