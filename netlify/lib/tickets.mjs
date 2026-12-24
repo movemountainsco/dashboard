@@ -30,12 +30,50 @@ export const ESCALATION_LEVELS = ['department', 'planning', 'management'];
 
 export const ESCALATION_DAYS = Number(process.env.TICKET_ESCALATION_DAYS || 14);
 
+/** How many times a ticket write is retried after losing a race to another write. */
+const MAX_WRITE_ATTEMPTS = 5;
+
+export class TicketForbiddenError extends Error {}
+export class TicketConflictError extends Error {}
+
 function store() {
   return getStore({ name: 'tickets', consistency: 'strong' });
 }
 
 export function ticketStore() {
   return store();
+}
+
+function ticketKey(id) {
+  return `tickets/${id}.json`;
+}
+
+/** The stored ticket plus the ETag of exactly that version, or null. */
+async function readStored(blobs, key) {
+  const entry = await blobs.getWithMetadata(key, { type: 'json' }).catch(() => null);
+  if (!entry?.data) return null;
+  return { ticket: entry.data, etag: entry.etag };
+}
+
+/**
+ * Read a ticket and persist auto-escalation if it flips. The write only lands
+ * if nobody else has written the ticket since it was read, so a stale copy can
+ * never overwrite a newer update.
+ */
+async function loadTicket(blobs, key) {
+  let ticket = null;
+  for (let attempt = 0; attempt < MAX_WRITE_ATTEMPTS; attempt += 1) {
+    const stored = await readStored(blobs, key);
+    if (!stored) return null;
+
+    const result = applyAutoEscalation(stored.ticket);
+    ticket = result.ticket;
+    if (!result.changed) return ticket;
+
+    const { modified } = await blobs.setJSON(key, ticket, { onlyIfMatch: stored.etag });
+    if (modified) return ticket;
+  }
+  return ticket;
 }
 
 /* ------------------------------------------------------------------ */
@@ -144,18 +182,12 @@ export async function createTicket({ client, subject, description, origin_depart
     }],
   };
 
-  await blobs.setJSON(`tickets/${id}.json`, ticket);
+  await blobs.setJSON(ticketKey(id), ticket);
   return ticket;
 }
 
 export async function getTicket(id) {
-  const blobs = store();
-  const t = await blobs.get(`tickets/${id}.json`, { type: 'json' }).catch(() => null);
-  if (!t) return null;
-
-  const { ticket, changed } = applyAutoEscalation(t);
-  if (changed) await blobs.setJSON(`tickets/${id}.json`, ticket);
-  return ticket;
+  return loadTicket(store(), ticketKey(id));
 }
 
 /**
@@ -168,11 +200,8 @@ export async function listTickets({ department, status, openOnly } = {}) {
 
   const out = [];
   for (const e of entries) {
-    const t = await blobs.get(e.key, { type: 'json' }).catch(() => null);
-    if (!t) continue;
-
-    const { ticket, changed } = applyAutoEscalation(t);
-    if (changed) await blobs.setJSON(e.key, ticket);
+    const ticket = await loadTicket(blobs, e.key);
+    if (!ticket) continue;
 
     if (department && ticket.origin_department !== department) continue;
     if (status && ticket.status !== status) continue;
@@ -188,12 +217,32 @@ export async function listTickets({ department, status, openOnly } = {}) {
 /**
  * Append an update. `changes` may set status, priority, escalation_level or
  * assignment; everything is recorded in the audit trail.
+ *
+ * `authorize(ticket)` is called with the exact version the update is built
+ * from, and the write only lands if that version is still the stored one. If
+ * another write got there first, the ticket is re-read and authorised again,
+ * so a decision made on a stale copy can never be saved.
  */
-export async function updateTicket({ id, changes, note, user }) {
+export async function updateTicket({ id, changes, note, user, authorize = () => true }) {
   const blobs = store();
-  const existing = await getTicket(id);
-  if (!existing) return null;
+  const key = ticketKey(id);
 
+  for (let attempt = 0; attempt < MAX_WRITE_ATTEMPTS; attempt += 1) {
+    const stored = await readStored(blobs, key);
+    if (!stored) return null;
+
+    const { ticket: existing } = applyAutoEscalation(stored.ticket);
+    if (!authorize(existing)) throw new TicketForbiddenError();
+
+    const next = applyUpdate(existing, { changes, note, user });
+    const { modified } = await blobs.setJSON(key, next, { onlyIfMatch: stored.etag });
+    if (modified) return next;
+  }
+
+  throw new TicketConflictError(`Ticket ${id} is being updated by someone else. Try again.`);
+}
+
+function applyUpdate(existing, { changes, note, user }) {
   const nowIso = new Date().toISOString();
   const updates = [...(existing.updates || [])];
   const next = { ...existing };
@@ -249,7 +298,6 @@ export async function updateTicket({ id, changes, note, user }) {
   }
 
   next.updates = updates;
-  await blobs.setJSON(`tickets/${id}.json`, next);
   return next;
 }
 
